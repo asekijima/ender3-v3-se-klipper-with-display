@@ -154,9 +154,15 @@ class E3v3seDisplayMacro:
             parent.error("Invalid section '%s'" % id)
             raise Exception("Invalid section '%s'" % id)
 
-        gcode = config.get("gcode")
         label = config.get("label")
         icon = config.getint("icon", 14) # Defaults to icon_file
+        # Local patch: "choices" lines ("Label: gcode") open a submenu.
+        choices = []
+        for line in config.get("choices", "").strip().splitlines():
+            c_label, c_gcode = line.split(":", 1)
+            choices.append({"id": "%s.%d" % (id, len(choices) + 1), "icon": icon,
+                            "label": c_label.strip(), "gcode": c_gcode.strip(), "title": label})
+        gcode = config.get("gcode", None) if choices else config.get("gcode")
 
         parent.log("E3V3SE Display MACRO: id: '%s' label: '%s' icon: '%i' gcode: '%s'" % (id, label, icon, gcode))
 
@@ -164,7 +170,8 @@ class E3v3seDisplayMacro:
             "id": id,
             "icon": icon,
             "label": label,
-            "gcode": gcode
+            "gcode": gcode,
+            "choices": choices
         })
 
 
@@ -573,6 +580,7 @@ class E3v3seDisplay:
         self.gcode = self.printer.lookup_object("gcode")
         self.printer.register_event_handler("klippy:ready", self.handle_ready)
         self.encoder_state = self.ENCODER_DIFF_NO
+        self.busy = False
         language = config.get("language", "english")
         self.selected_language = self.languages[language]
 
@@ -583,6 +591,7 @@ class E3v3seDisplay:
 
         # Custom macro feature
         self.custom_macros = []
+        self.misc_parent = None
 
         # register for key events
         E3V3SEMenuKeys(config, self.key_event)
@@ -590,6 +599,7 @@ class E3v3seDisplay:
         # Message popup feature
         self.display_status = None
         self.last_display_status = None
+        self.cooldown_y = None
         self.printer.register_event_handler("klippy:notify_mcu_error", self.handle_mcu_error)
 
         # Icon finder feature
@@ -608,6 +618,9 @@ class E3v3seDisplay:
         self._update_timer = self.reactor.register_timer(self.EachMomentUpdate)
 
     def key_event(self, key, eventtime):
+        # Local patch: ignore the knob while a blocking command runs.
+        if self.busy and self.checkkey != self.ManualProbeProcess:
+            return
         if key == 'click':
             self.encoder_state = self.ENCODER_DIFF_ENTER
         elif key == 'long_click':
@@ -661,6 +674,46 @@ class E3v3seDisplay:
                 self.gcode.register_command("M117", self.cmd_M117)
         except Exception as e: 
             self.error("Error registering M117: %s" % e)
+
+    def run_busy(self, message, func):
+        # Local patch: "please wait" box while a blocking command runs.
+        self.busy = True
+        top = self.HEADER_HEIGHT + 50
+        self.lcd.draw_rectangle(1, self.color_popup_background, 15, top, 225, 195)
+        self.lcd.draw_rectangle(0, self.color_white, 15, top, 225, 195)
+        for y, text in ((110, message), (160, "Please wait...")):
+            self.lcd.draw_string_centered(
+                False, self.lcd.font_8x8, self.color_white,
+                self.color_popup_background, self.MENU_CHR_W, self.MENU_CHR_W,
+                self.lcd.screen_width / 2, y, text)
+        self.Draw_Busy_Temp()
+        try:
+            func()
+        finally:
+            self.busy = False
+
+    def Draw_Busy_Temp(self):
+        ext = self.printer.lookup_object("extruder").get_status(self.reactor.monotonic())
+        text = "Nozzle %d / %d C" % (ext["temperature"], ext["target"])
+        self.lcd.draw_string_centered(
+            True, self.lcd.font_8x8, self.color_white,
+            self.color_popup_background, self.MENU_CHR_W, self.MENU_CHR_W,
+            self.lcd.screen_width / 2, 135, text.center(20))
+
+    def Draw_Cooldown_Temp(self):
+        # Local patch: live temperatures in the popup while [gcode_macro _COOLDOWN] is cooling.
+        cool = self.printer.lookup_object("gcode_macro _COOLDOWN", None)
+        if cool is None or cool.variables.get("state") != "cooling":
+            self.cooldown_y = None
+            return
+        now = self.reactor.monotonic()
+        rows = (("Bed", "heater_bed", "bed_max"), ("Nozzle", "extruder", "nozzle_max"))
+        for i, (label, heater, limit) in enumerate(rows):
+            temp = self.printer.lookup_object(heater).get_status(now)["temperature"]
+            text = "%s %d / %d C" % (label, temp, cool.variables.get(limit, 0))
+            self.lcd.draw_string(
+                True, self.lcd.font_8x8, self.color_white, self.color_popup_background,
+                30, self.cooldown_y + 18 * i, text.ljust(20))
 
     def handle_mcu_error(self, *args):
         self.show_popup(self.printer.get_state_message())
@@ -858,15 +911,26 @@ class E3v3seDisplay:
                 else:
                     self.Move_Highlight(-1, self.select_misc.now + self.MROWS - self.index_misc)# Move highlight
         elif encoder_state == self.ENCODER_DIFF_ENTER:
-            if self.select_misc.now == 0: # Back
+            if self.select_misc.now == 0 and self.misc_parent is not None:
+                self.custom_macros, self.misc_parent = self.misc_parent, None
+                self.Draw_Misc_Menu()
+            elif self.select_misc.now == 0: # Back
                 self.select_misc.set(0)
                 self.Goto_MainMenu()
+            elif self.custom_macros[self.select_misc.now - 1].get("choices"):
+                self.misc_parent = self.custom_macros
+                self.custom_macros = self.custom_macros[self.select_misc.now - 1]["choices"]
+                self.Draw_Misc_Menu()
             else:
                 macro = self.custom_macros[self.select_misc.now - 1]
+                if self.misc_parent is not None:
+                    self.custom_macros, self.misc_parent = self.misc_parent, None
                 self.log("Running custom macro '%s'" % macro["id"])
 
                 try:
-                    self.gcode.run_script_from_command(macro["gcode"])
+                    self.run_busy(macro.get("title", macro["label"])[:24], lambda: self.gcode.run_script_from_command(macro["gcode"]))
+                    if self.checkkey == self.Misc:
+                        self.Draw_Misc_Menu()
                 except Exception as e:
                     self.error("Error running custom macro '%s': %s" % (macro["id"], e))
                     self.gcode.respond_info("Error running custom macro '%s': %s" % (macro["id"], e))
@@ -1150,8 +1214,9 @@ class E3v3seDisplay:
                 self.Draw_Tune_Menu()
             elif self.select_print.now == 1:  # Pause
                 if self.pd.HMI_flag.pause_flag:
-                    self.show_pause()
-                    self.pd.resume_job()
+                    self.checkkey = self.Print_window
+                    self.run_busy("Resuming", self.pd.resume_job)
+                    self.Goto_PrintProcess()
                 else:
                     self.pd.HMI_flag.select_flag = True
                     self.checkkey = self.Print_window
@@ -1247,6 +1312,7 @@ class E3v3seDisplay:
                 self.Goto_MainMenu()
 
             self.popup_caller = None
+            self.cooldown_y = None
 
     def HMI_IconFinder(self):
         encoder_state = self.get_encoder_state()
@@ -1291,12 +1357,12 @@ class E3v3seDisplay:
                 if self.pd.HMI_flag.select_flag:
                     self.pd.HMI_flag.pause_action = True
                     self.show_continue()
-                    self.pd.pause_job()
+                    self.run_busy("Pausing", self.pd.pause_job)
                 self.Goto_PrintProcess()
             elif self.select_print.now == 2:  # stop window
                 if self.pd.HMI_flag.select_flag:
                     self.dwin_abort_flag = True  # Reset feedrate, return to Home
-                    self.pd.cancel_job()
+                    self.run_busy("Stopping", self.pd.cancel_job)
                     self.Goto_MainMenu()
                 else:
                     self.Goto_PrintProcess()  # cancel stop
@@ -4033,17 +4099,23 @@ class E3v3seDisplay:
             self.time_since_movement = 0
             if self.checkkey != self.MessagePopup:
                 self.popup_caller = self.checkkey
+            else:
+                self.Clear_Menu_Area()  # a smaller popup must not sit inside the previous one
             self.checkkey = self.MessagePopup
 
             # Given the message length, split it into multiple lines
             padding = 15
             max_line = int((self.lcd.screen_width - padding * 4) / self.MENU_CHR_W)
             lines = textwrap.wrap(message, width=max_line)
+            cool = self.printer.lookup_object("gcode_macro _COOLDOWN", None)
+            cooling = cool is not None and cool.variables.get("state") == "cooling"
+            self.cooldown_y = None
 
             # Calculate sizing
             line_height = 18
             button_height = 31
-            height = line_height * len(lines) + button_height + padding * 3
+            # Local patch: two extra rows for Draw_Cooldown_Temp
+            height = line_height * (len(lines) + 2 * cooling) + button_height + padding * 3
             y = (self.lcd.screen_height - self.HEADER_HEIGHT) / 2 - height / 2 + self.HEADER_HEIGHT
 
             # Draw the outline and fill
@@ -4063,6 +4135,10 @@ class E3v3seDisplay:
                     line.strip()
                 )
                 y += line_height 
+            if cooling:
+                self.cooldown_y = y
+                self.Draw_Cooldown_Temp()
+                y += 2 * line_height
             
             # Draw ok button
             y += padding
@@ -4377,6 +4453,9 @@ class E3v3seDisplay:
             elif self.pd.status == "error":
                 self.show_popup(self.printer.get_state_message())
 
+        if self.busy:
+            self.Draw_Busy_Temp()
+
         if self.is_manual_probe_active():
             if self.checkkey != self.ManualProbeProcess:
                 self.Goto_ManualProbe_Menu()
@@ -4429,9 +4508,13 @@ class E3v3seDisplay:
             self.Draw_Status_Area(update)
 
         # Check for errors and/or incoming messages
-        if self.display_status is not None and self.display_status.message and len(self.display_status.message) > 0 and self.last_display_status != self.display_status.message:
-            self.show_popup(self.display_status.message)
-            self.last_display_status = self.display_status.message
+        # Local patch: a cleared message is tracked too, so the same text pops up again next time.
+        message = self.display_status.message if self.display_status is not None else None
+        if message != self.last_display_status:
+            self.last_display_status = message
+            self.show_popup(message)
+        if self.checkkey == self.MessagePopup and self.cooldown_y is not None:
+            self.Draw_Cooldown_Temp()
 
         self.time_since_movement += 1
         if (self.time_since_movement >= self.display_dim_timeout) & (not self.is_dimmed):

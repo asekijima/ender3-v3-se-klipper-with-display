@@ -99,6 +99,21 @@ label: Clean nozzle
 icon: 9
 ```
 
+Instead of `gcode`, an item can have `choices`: one `Label: gcode` per line. Selecting the item opens a submenu with those entries (Back returns to Misc).
+
+```yaml
+[e3v3se_display MACRO1]
+label: Load filament
+icon: 14
+choices:
+  PLA 210: LOAD_FILAMENT TEMP=210
+  PETG 240: LOAD_FILAMENT TEMP=240
+```
+
+While a macro, Pause, Resume or Stop runs, the screen shows a "Please wait..." box with the nozzle temperature and ignores the knob, so a second click cannot start the command again.
+
+If a `[gcode_macro _COOLDOWN]` exists with variables `state`, `bed_max` and `nozzle_max`, any message popup shown while `state` is `cooling` also shows live bed and nozzle temperatures against those limits.
+
 To browse the icon library, call the `ENDER_SE_DISPLAY_ICON_FINDER` macro using your Klipper console and use the screen to navigate through the icons.
 
 ## Supported features
