@@ -427,10 +427,13 @@ class PRTouchZOffsetWrapper:
         z_adjust = z_offset + start_z_offset
         self.pnt_msg('z_adjust: %.3f' % z_adjust)
         if gcmd.get_int('APPLY_Z_ADJUST', 0) == 1:
-            self.obj.gcode.run_script_from_command('SET_GCODE_OFFSET Z_ADJUST=%f MOVE=1' % (z_adjust))
+            # Nozzle touches bed z_offset higher than the probe predicts.
+            self.obj.gcode.run_script_from_command('SET_GCODE_OFFSET Z_ADJUST=%f MOVE=1' % (z_offset))
 
-        z_probe[2] = homing_origin[2] + z_adjust - start_z_offset
-        self.probe_calibrate_finalize(z_probe)
+        # Local fix: upstream ProbeResult is immutable; save the nozzle-to-probe height directly.
+        new_z_offset = start_z_offset - z_offset
+        self.pnt_msg('New probe z_offset: %.3f' % new_z_offset)
+        self.probe_calibrate_finalize([0., 0., -new_z_offset])
 
     cmd_PRTOUCH_ACCURACY_help = "Probe Z-height accuracy at sensoor position"
     def cmd_PRTOUCH_ACCURACY(self, gcmd):
