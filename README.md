@@ -110,6 +110,19 @@ choices:
   PETG 240: LOAD_FILAMENT TEMP=240
 ```
 
+With Moonraker's `[spoolman]` enabled, an item can also have `spool_gcode`. The submenu then lists the Spoolman spools first, each with a color square from the filament's `color_hex` (stripes for `multi_color_hexes`), its extruder temperature and remaining weight; the active spool is marked `*`. `{id}` and `{temp}` in `spool_gcode` are replaced with the spool ID and the filament's `settings_extruder_temp` (or `spool_default_temp` in `[e3v3se_display]`, default 210). `spools: active` lists only the active spool. Spools are fetched from Moonraker (`moonraker_url`, default `http://127.0.0.1:7125`) in a background thread when the Misc menu opens; if Spoolman is unreachable only the `choices` are shown.
+
+```yaml
+[e3v3se_display MACRO3]
+label: Load filament
+icon: 14
+spool_gcode: LOAD_FILAMENT TEMP={temp} SPOOL={id}
+choices:
+  Other PLA 210: LOAD_FILAMENT TEMP=210 SPOOL=0
+```
+
+The macros receiving `SPOOL` are yours, e.g. `SET_ACTIVE_SPOOL`/`CLEAR_ACTIVE_SPOOL` from Moonraker's Spoolman docs.
+
 While a macro, Pause, Resume or Stop runs, the screen shows a "Please wait..." box with the nozzle temperature and ignores the knob, so a second click cannot start the command again.
 
 If a `[gcode_macro _COOLDOWN]` exists with variables `state`, `bed_max` and `nozzle_max`, any message popup shown while `state` is `cooling` also shows live bed and nozzle temperatures against those limits.

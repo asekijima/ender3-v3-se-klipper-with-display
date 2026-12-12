@@ -2,6 +2,9 @@ import logging
 import math
 import time
 import textwrap
+import json
+import threading
+import urllib.request
 from .display.menu_keys import MenuKeys
 from .TJC3224 import TJC3224_LCD
 from .printerInterface import PrinterData
@@ -162,7 +165,10 @@ class E3v3seDisplayMacro:
             c_label, c_gcode = line.split(":", 1)
             choices.append({"id": "%s.%d" % (id, len(choices) + 1), "icon": icon,
                             "label": c_label.strip(), "gcode": c_gcode.strip(), "title": label})
-        gcode = config.get("gcode", None) if choices else config.get("gcode")
+        # Local patch: "spool_gcode" adds one choice per Spoolman spool ({id}, {temp} filled in).
+        spool_gcode = config.get("spool_gcode", None)
+        spools = config.getchoice("spools", {"all": "all", "active": "active"}, "all")
+        gcode = config.get("gcode", None) if choices or spool_gcode else config.get("gcode")
 
         parent.log("E3V3SE Display MACRO: id: '%s' label: '%s' icon: '%i' gcode: '%s'" % (id, label, icon, gcode))
 
@@ -171,7 +177,9 @@ class E3v3seDisplayMacro:
             "icon": icon,
             "label": label,
             "gcode": gcode,
-            "choices": choices
+            "choices": choices,
+            "spool_gcode": spool_gcode,
+            "spools": spools
         })
 
 
@@ -593,6 +601,13 @@ class E3v3seDisplay:
         self.custom_macros = []
         self.misc_parent = None
 
+        # Spoolman spools, fetched from Moonraker in a background thread
+        self.moonraker_url = config.get("moonraker_url", "http://127.0.0.1:7125")
+        self.spool_default_temp = config.getint("spool_default_temp", 210)
+        self.spools = None
+        self.active_spool = None
+        self.spool_thread = None
+
         # register for key events
         E3V3SEMenuKeys(config, self.key_event)
 
@@ -691,6 +706,48 @@ class E3v3seDisplay:
             func()
         finally:
             self.busy = False
+
+    def refresh_spools(self):
+        if self.spool_thread is None or not self.spool_thread.is_alive():
+            self.spool_thread = threading.Thread(target=self._fetch_spools, daemon=True)
+            self.spool_thread.start()
+
+    def _fetch_spools(self):
+        # Runs off the reactor: only assigns attributes, never draws.
+        try:
+            body = json.dumps({"request_method": "GET", "path": "/v1/spool?allow_archived=false"})
+            req = urllib.request.Request(self.moonraker_url + "/server/spoolman/proxy", body.encode(),
+                                         {"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                spools = json.load(r)["result"]
+            with urllib.request.urlopen(self.moonraker_url + "/server/spoolman/spool_id", timeout=5) as r:
+                active = json.load(r)["result"]["spool_id"]
+            self.spools, self.active_spool = spools, active
+        except Exception as e:
+            self.spools = None
+            logging.info("E3V3SE Display: Spoolman unavailable: %s" % e)
+
+    def spool_choices(self, macro):
+        if not macro.get("spool_gcode") or not self.spools:
+            return []
+        out = []
+        for spool in sorted(self.spools, key=lambda s: s["id"]):
+            if macro["spools"] == "active" and spool["id"] != self.active_spool:
+                continue
+            fil = spool.get("filament") or {}
+            temp = int(fil.get("settings_extruder_temp") or self.spool_default_temp)
+            tail = " %dC" % temp
+            if spool.get("remaining_weight") is not None:
+                tail += " %dg" % spool["remaining_weight"]
+            mark = "*" if spool["id"] == self.active_spool else ""
+            name = fil.get("name") or fil.get("material") or "Spool %d" % spool["id"]
+            name = name[:self.MENU_CHAR_LIMIT - len(mark) - len(tail)]
+            hexes = fil.get("multi_color_hexes") or fil.get("color_hex") or ""
+            gcode = macro["spool_gcode"].replace("{id}", str(spool["id"])).replace("{temp}", str(temp))
+            out.append({"id": "%s.spool%d" % (macro["id"], spool["id"]), "icon": macro["icon"],
+                        "label": mark + name + tail, "gcode": gcode, "title": macro["label"],
+                        "colors": [h.strip() for h in hexes.split(",") if h.strip()]})
+        return out
 
     def Draw_Busy_Temp(self):
         ext = self.printer.lookup_object("extruder").get_status(self.reactor.monotonic())
@@ -813,6 +870,7 @@ class E3v3seDisplay:
             if self.select_page.now == 3:  # Leveling or Info
                 if self.pd.HAS_ONESTEP_LEVELING:
                     self.checkkey = self.Misc
+                    self.refresh_spools()
                     self.Clear_Screen()
                     self.Draw_Misc_Menu()
                 else:
@@ -917,9 +975,15 @@ class E3v3seDisplay:
             elif self.select_misc.now == 0: # Back
                 self.select_misc.set(0)
                 self.Goto_MainMenu()
-            elif self.custom_macros[self.select_misc.now - 1].get("choices"):
+            elif self.custom_macros[self.select_misc.now - 1].get("choices") or \
+                    self.custom_macros[self.select_misc.now - 1].get("spool_gcode"):
+                parent = self.custom_macros[self.select_misc.now - 1]
+                choices = self.spool_choices(parent) + parent["choices"]
+                if not choices:
+                    self.show_popup("Spoolman unavailable")
+                    return
                 self.misc_parent = self.custom_macros
-                self.custom_macros = self.custom_macros[self.select_misc.now - 1]["choices"]
+                self.custom_macros = choices
                 self.Draw_Misc_Menu()
             else:
                 macro = self.custom_macros[self.select_misc.now - 1]
@@ -929,6 +993,7 @@ class E3v3seDisplay:
 
                 try:
                     self.run_busy(macro.get("title", macro["label"])[:24], lambda: self.gcode.run_script_from_command(macro["gcode"]))
+                    self.refresh_spools()
                     if self.checkkey == self.Misc:
                         self.Draw_Misc_Menu()
                 except Exception as e:
@@ -2875,7 +2940,28 @@ class E3v3seDisplay:
     # Display a custom macro item
     def Draw_CustomMacroItem(self, item, row=0):
         macro = self.custom_macros[item]
-        self.Draw_Menu_Line(row, macro["icon"], macro["label"])
+        if "colors" in macro:
+            self.Draw_Menu_Line(row, False, macro["label"])
+            self.Draw_Color_Swatch(row, macro["colors"])
+        else:
+            self.Draw_Menu_Line(row, macro["icon"], macro["label"])
+
+    def Draw_Color_Swatch(self, line, hexes):
+        # Local patch: spool color square (stripes for multi-color) in place of the icon.
+        x0, x1, y0, y1 = 18, 38, self.MBASE(line) - 8, self.MBASE(line) + 12
+        self.lcd.draw_rectangle(1, self.color_background_black, 14, y0 - 4, 42, y1 + 4)
+        colors = []
+        for h in hexes:
+            try:
+                v = int(h.lstrip("#")[:6], 16)
+            except ValueError:
+                continue
+            colors.append(((v >> 19) & 0x1F) << 11 | ((v >> 10) & 0x3F) << 5 | (v >> 3) & 0x1F)
+        for i, c in enumerate(colors):
+            sx0 = x0 + (x1 - x0) * i // len(colors)
+            sx1 = x0 + (x1 - x0) * (i + 1) // len(colors)
+            self.lcd.draw_rectangle(1, c, sx0, y0, sx1, y1)
+        self.lcd.draw_rectangle(0, self.color_popup_text, x0, y0, x1, y1)
 
     def Draw_Confirm_Cancel_Buttons(self):
         if self.select_confirm.now == 1:
